@@ -1,0 +1,257 @@
+name: Build Customer Support Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SCITER_RUST_VERSION: "1.75"
+  LLVM_VERSION: "15.0.6"
+  FLUTTER_VERSION: "3.24.5"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VCPKG_CMAKE_VERSION: "4.3.0"
+  VCPKG_BINARY_SOURCES: "clear"
+
+jobs:
+  generate-bridge:
+    uses: ./.github/workflows/bridge.yml
+    with:
+      use-cache: false
+
+  topmost:
+    uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
+    with:
+      upload-artifact: true
+      target: windows-2022
+      configuration: Release
+      platform: x64
+      target_version: Windows10
+
+  customer-windows:
+    needs: [generate-bridge, topmost]
+    runs-on: windows-2022
+    timeout-minutes: 180
+    strategy:
+      matrix:
+        job:
+          - target: x86_64-pc-windows-msvc
+            arch: x86_64
+            flutter-arch: x64
+            vcpkg-triplet: x64-windows-static
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          # arm64 is on Flutter 3.44, so it needs the bridge generated with the same Flutter
+          # (its *.freezed.dart must match the freezed the arm64 build resolves). x64 and every
+          # other platform keep the default 3.22.3-generated bridge.
+          name: bridge-artifact
+          path: ./
+
+
+      - name: Enforce customer-only policy in source
+        shell: python
+        run: |
+          """Apply a fail-closed, source-level customer policy to a RustDesk checkout."""
+          from pathlib import Path
+          import re
+          
+          ROOT = Path.cwd()
+          cfg = ROOT / 'libs/hbb_common/src/config.rs'
+          client = ROOT / 'src/client.rs'
+          text = cfg.read_text(encoding='utf-8')
+          
+          def once(text, old, new):
+              if text.count(old) != 1:
+                  raise RuntimeError('Upstream changed; stop for review: ' + old[:95])
+              return text.replace(old, new, 1)
+          
+          policy = {
+              'custom-rendezvous-server': '189.24.102.128:32116',
+              'relay-server': '189.24.102.128:21117',
+              'key': 'Dbt9JwWyNawTzww0U60yhTor6RvQu2U7oTyAv39W4hs=',
+              'api-server': '',
+              'approve-mode': 'click',
+              'enable-check-update': 'N',
+          }
+          anchor = 'pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = Default::default();'
+          entries = ',\n'.join('        ("%s".to_owned(), "%s".to_owned())' % pair for pair in policy.items())
+          text = once(text, anchor, 'pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(HashMap::from([\n' + entries + '\n    ]));')
+          text = once(text, 'pub static ref HARD_SETTINGS: RwLock<HashMap<String, String>> = Default::default();', '''pub static ref HARD_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(HashMap::from([
+                  ("conn-type".to_owned(), "incoming".to_owned()),
+                  ("disable-settings".to_owned(), "Y".to_owned()),
+                  ("disable-account".to_owned(), "Y".to_owned()),
+                  ("disable-ab".to_owned(), "Y".to_owned()),
+              ]));''')
+          for fn, value in [('is_incoming_only', 'true'), ('is_outgoing_only', 'false')]:
+              pattern = r'pub fn ' + fn + r'\(\) -> bool \{[^{}]*\}'
+              if len(re.findall(pattern,text)) != 1:
+                  raise RuntimeError('Unexpected function body: ' + fn)
+              text = re.sub(pattern, 'pub fn '+fn+'() -> bool {\n    '+value+' // Customer-support build: enforced in the connection engine.\n}', text)
+          text += '''
+          #[cfg(test)]
+          mod customer_policy_tests {
+              use super::*;
+              #[test]
+              fn customer_build_enforces_incoming_and_manual_consent() {
+                  assert!(is_incoming_only());
+                  assert!(!is_outgoing_only());
+                  assert_eq!(Config::get_option("approve-mode"), "click");
+                  assert_eq!(Config::get_option("custom-rendezvous-server"), "189.24.102.128:32116");
+                  assert_eq!(Config::get_option("relay-server"), "189.24.102.128:21117");
+                  assert_eq!(Config::get_option("key"), "Dbt9JwWyNawTzww0U60yhTor6RvQu2U7oTyAv39W4hs=");
+                  assert!(is_disable_settings());
+              }
+          }
+          '''
+          c = client.read_text(encoding='utf-8')
+          c = once(c, 'if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {', 'if config::is_incoming_only() { // Customer build: no switch-sides exception.')
+          cfg.write_text(text,encoding='utf-8')
+          client.write_text(c,encoding='utf-8')
+          assert 'pub fn is_incoming_only() -> bool {\n    true' in text
+          assert 'if config::is_incoming_only() { // Customer build:' in c
+          print('Customer policy applied: incoming only, no reverse-control exception, manual consent, fixed server.')
+
+      - name: Archive corresponding modified source
+        shell: python
+        run: |
+          import pathlib, subprocess, tarfile
+          pathlib.Path('CUSTOMER-BUILD.txt').write_text('Modified customer-support build. Incoming only; manual acceptance.\nSource revision: '+subprocess.check_output(['git','rev-parse','HEAD'],text=True),encoding='utf-8')
+          with tarfile.open('customer-source.tar.gz','w:gz') as t:
+              for p in pathlib.Path('.').rglob('*'):
+                  if p.is_file() and '.git' not in p.parts and p.name != 'customer-source.tar.gz':
+                      t.add(p,arcname=str(p),recursive=False)
+
+      - name: Upload modified source and license
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: CustomerSupport-Corresponding-Source
+          path: customer-source.tar.gz
+          if-no-files-found: error
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Install flutter
+        id: flutter
+        # arm64 builds with FLUTTER_WINDOWS_ARM_VERSION (>=3.44); x64 stays on FLUTTER_VERSION.
+        # subosito only ships an x64 Windows SDK (Flutter's release manifest lists x64 only),
+        # so it installs x64 on both arches. The arm64 runner re-bootstraps Dart to arm64 in
+        # the next step.
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225  # v2.12.0; https://github.com/subosito/flutter-action/issues/277
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+
+      - name: Replace engine with rustdesk custom flutter engine
+        if: ${{ matrix.job.arch == 'x86_64' }}
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          # The `main` release is re-uploaded in place: a new engine needs its hash here.
+          if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+
+      - name: Patch flutter
+        # x64 stays on Flutter 3.24.5, which needs the dropdown filter patch.
+        # arm64 is on Flutter 3.44 (patched separately below) and does not use this patch.
+        if: ${{ matrix.job.arch == 'x86_64' }}
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          if [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]]; then
+            git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
+
+      - name: Get Flutter packages (lockfile enforced)
+        # `flutter pub get`, not `flutter packages pub get`: that one only forwards to `dart pub`.
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.SCITER_RUST_VERSION }}
+          targets: ${{ matrix.job.target }}
+          components: "rustfmt"
+
+      - name: Setup vcpkg with Github Actions binary cache
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_BINARY_SOURCES: clear
+          VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.job.vcpkg-triplet }}
+        run: |
+          if ! $VCPKG_ROOT/vcpkg \
+            install \
+            --triplet ${{ matrix.job.vcpkg-triplet }} \
+            --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+              echo "$_1:"
+              echo "======"
+              cat "$_1"
+              echo "======"
+              echo ""
+            done
+            exit 1
+          fi
+          head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
+        shell: bash
+
+
+      - name: Build Windows customer client
+        run: |
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          if ($LASTEXITCODE -ne 0) { throw 'RustDesk build failed' }
+          if (-not (Test-Path './flutter/build/windows/x64/runner/Release/rustdesk.exe')) { throw 'Client EXE was not produced' }
+          Move-Item -LiteralPath './flutter/build/windows/x64/runner/Release' -Destination './rustdesk'
+
+      - name: Test compiled customer policy
+        run: |
+          cargo test --locked --release -p hbb_common customer_policy_tests --lib
+          if ($LASTEXITCODE -ne 0) { throw 'Customer policy tests failed' }
+
+      - name: Add support window helper
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: topmostwindow-artifacts-x64
+          path: ./rustdesk
+
+      - name: Build single-file EXE
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+          popd
+          mkdir -p customer-package
+          cp ./target/release/rustdesk-portable-packer.exe ./customer-package/CustomerSupport.exe
+          cp LICENCE ./customer-package/ 2>/dev/null || cp LICENSE ./customer-package/
+          cp CUSTOMER-BUILD.txt ./customer-package/
+          sha256sum ./customer-package/CustomerSupport.exe > ./customer-package/SHA256.txt
+
+      - name: Upload customer EXE
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: CustomerSupport-Windows-x64
+          path: customer-package/
+          if-no-files-found: error
