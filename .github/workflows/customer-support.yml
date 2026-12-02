@@ -56,6 +56,23 @@ jobs:
           path: ./
 
 
+      - name: Prepare fixed password from repository secret
+        shell: python
+        env:
+          CUSTOMER_SUPPORT_PASSWORD: ${{ secrets.CUSTOMER_SUPPORT_PASSWORD }}
+        run: |
+          import os, secrets, hashlib, base64
+          password = os.environ.get('CUSTOMER_SUPPORT_PASSWORD', '')
+          if not password:
+              raise SystemExit('Set repository Actions secret CUSTOMER_SUPPORT_PASSWORD before building.')
+          salt = secrets.token_hex(16)
+          storage = '00' + base64.b64encode(hashlib.sha256((password + salt).encode('utf-8')).digest()).decode('ascii')
+          print('::add-mask::' + storage)
+          print('::add-mask::' + salt)
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as f:
+              f.write('CUSTOMER_PASSWORD_STORAGE=' + storage + '\n')
+              f.write('CUSTOMER_PASSWORD_SALT=' + salt + '\n')
+
       - name: Enforce customer-only policy in source
         shell: python
         run: |
@@ -78,7 +95,8 @@ jobs:
               'relay-server': '189.24.102.128:21117',
               'key': 'Dbt9JwWyNawTzww0U60yhTor6RvQu2U7oTyAv39W4hs=',
               'api-server': '',
-              'approve-mode': 'click',
+              'approve-mode': 'password',
+              'verification-method': 'use-permanent-password',
               'enable-check-update': 'N',
           }
           anchor = 'pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = Default::default();'
@@ -86,6 +104,8 @@ jobs:
           text = once(text, anchor, 'pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(HashMap::from([\n' + entries + '\n    ]));')
           text = once(text, 'pub static ref HARD_SETTINGS: RwLock<HashMap<String, String>> = Default::default();', '''pub static ref HARD_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(HashMap::from([
                   ("conn-type".to_owned(), "incoming".to_owned()),
+                  ("password".to_owned(), env!("CUSTOMER_PASSWORD_STORAGE").to_owned()),
+                  ("salt".to_owned(), env!("CUSTOMER_PASSWORD_SALT").to_owned()),
                   ("disable-settings".to_owned(), "Y".to_owned()),
                   ("disable-account".to_owned(), "Y".to_owned()),
                   ("disable-ab".to_owned(), "Y".to_owned()),
@@ -100,10 +120,19 @@ jobs:
           mod customer_policy_tests {
               use super::*;
               #[test]
-              fn customer_build_enforces_incoming_and_manual_consent() {
+              fn customer_build_enforces_incoming_and_password() {
                   assert!(is_incoming_only());
                   assert!(!is_outgoing_only());
-                  assert_eq!(Config::get_option("approve-mode"), "click");
+                  assert_eq!(Config::get_option("approve-mode"), "password");
+                  assert_eq!(Config::get_option("verification-method"), "use-permanent-password");
+                  let supplied = std::env::var("CUSTOMER_TEST_PASSWORD").expect("Test password secret missing");
+                  let (storage, salt) = Config::get_preset_password_storage_and_salt();
+                  assert!(preset_permanent_password_storage_is_usable_for_auth(&storage, &salt));
+                  let actual = decode_preset_password_h1_from_storage(&storage).unwrap();
+                  assert!(actual == compute_permanent_password_h1(&supplied, &salt));
+                  assert!(actual != compute_permanent_password_h1("deliberately-wrong-test-password", &salt));
+                  assert!(Config::is_disable_change_permanent_password());
+                  assert!(Config::get_local_permanent_password_storage_and_salt().0.is_empty());
                   assert_eq!(Config::get_option("custom-rendezvous-server"), "189.24.102.128:32116");
                   assert_eq!(Config::get_option("relay-server"), "189.24.102.128:21117");
                   assert_eq!(Config::get_option("key"), "Dbt9JwWyNawTzww0U60yhTor6RvQu2U7oTyAv39W4hs=");
@@ -113,17 +142,35 @@ jobs:
           '''
           c = client.read_text(encoding='utf-8')
           c = once(c, 'if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {', 'if config::is_incoming_only() { // Customer build: no switch-sides exception.')
+          
+          # A customer binary must not fall back to a different password from an existing standard client.
+          text = once(text, """    pub fn get_local_permanent_password_storage_and_salt() -> (String, String) {
+                  let config = CONFIG.read().unwrap();
+                  (config.password.clone(), config.salt.clone())
+              }""", """    pub fn get_local_permanent_password_storage_and_salt() -> (String, String) {
+                  (String::new(), String::new()) // Customer edition uses its fixed preset only.
+              }""")
+          pattern = r'pub fn is_disable_change_permanent_password\(\) -> bool \{[^{}]*\}'
+          if len(re.findall(pattern,text)) != 1:
+              raise RuntimeError('Permanent password change policy changed upstream')
+          text = re.sub(pattern, 'pub fn is_disable_change_permanent_password() -> bool { true }', text)
+          home = ROOT / 'flutter/lib/desktop/pages/desktop_home_page.dart'
+          dart = home.read_text(encoding='utf-8')
+          dart = once(dart, 'if (!isOutgoingOnly) buildPasswordBoard(context),',
+              "if (!isOutgoingOnly) const Padding(padding: EdgeInsets.all(20), child: Text('Password-protected remote support')), ")
+          home.write_text(dart,encoding='utf-8')
+          
           cfg.write_text(text,encoding='utf-8')
           client.write_text(c,encoding='utf-8')
           assert 'pub fn is_incoming_only() -> bool {\n    true' in text
           assert 'if config::is_incoming_only() { // Customer build:' in c
-          print('Customer policy applied: incoming only, no reverse-control exception, manual consent, fixed server.')
+          print('Customer policy applied: incoming only, no reverse-control exception, fixed password from build secrets, hidden password UI, fixed server.')
 
       - name: Archive corresponding modified source
         shell: python
         run: |
           import pathlib, subprocess, tarfile
-          pathlib.Path('CUSTOMER-BUILD.txt').write_text('Modified customer-support build. Incoming only; manual acceptance.\nSource revision: '+subprocess.check_output(['git','rev-parse','HEAD'],text=True),encoding='utf-8')
+          pathlib.Path('CUSTOMER-BUILD.txt').write_text('Modified customer-support build. Incoming only; password authentication; password not displayed. Build requires CUSTOMER_SUPPORT_PASSWORD secret.\nSource revision: '+subprocess.check_output(['git','rev-parse','HEAD'],text=True),encoding='utf-8')
           with tarfile.open('customer-source.tar.gz','w:gz') as t:
               for p in pathlib.Path('.').rglob('*'):
                   if p.is_file() and '.git' not in p.parts and p.name != 'customer-source.tar.gz':
@@ -224,6 +271,8 @@ jobs:
           Move-Item -LiteralPath './flutter/build/windows/x64/runner/Release' -Destination './rustdesk'
 
       - name: Test compiled customer policy
+        env:
+          CUSTOMER_TEST_PASSWORD: ${{ secrets.CUSTOMER_SUPPORT_PASSWORD }}
         run: |
           cargo test --locked --release -p hbb_common customer_policy_tests --lib
           if ($LASTEXITCODE -ne 0) { throw 'Customer policy tests failed' }
